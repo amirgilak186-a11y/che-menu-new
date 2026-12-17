@@ -1,0 +1,44 @@
+(() => {
+    const footer = document.querySelector('.footer');
+    if (!footer) return;
+
+    let panel;
+    let frame;
+    const resize = new ResizeObserver(schedule);
+
+    function schedule() {
+        if (!frame) frame = requestAnimationFrame(update);
+    }
+
+    function update() {
+        frame = 0;
+        const currentPanel = document.getElementById('head_btns');
+        if (currentPanel !== panel) {
+            if (panel) resize.unobserve(panel);
+            panel = currentPanel;
+            if (panel) resize.observe(panel);
+        }
+        if (!panel) return;
+
+        const style = getComputedStyle(panel);
+        const bounds = panel.getBoundingClientRect();
+        // Check the resting position before the sliding panel crosses a link.
+        const offset = style.transform === 'none' ? 0 : new DOMMatrixReadOnly(style.transform).m42;
+        const overlap = style.position === 'fixed' && bounds.width && bounds.height
+            && [...footer.querySelectorAll('a[href]')].some(link =>
+                [...link.getClientRects()].some(rect => rect.width && rect.height && rect.left < bounds.right && rect.right > bounds.left
+                    && rect.top < bounds.bottom - offset && rect.bottom > bounds.top - offset)
+                && getComputedStyle(link).visibility === 'visible');
+        const visibility = overlap ? 'hidden' : '';
+        if (panel.style.visibility !== visibility) panel.style.visibility = visibility;
+    }
+
+    resize.observe(footer);
+    resize.observe(document.body);
+    new MutationObserver(schedule).observe(document.body, {childList: true});
+    window.addEventListener('scroll', schedule, {capture: true, passive: true});
+    window.addEventListener('resize', schedule, {passive: true});
+    window.visualViewport?.addEventListener('scroll', schedule, {passive: true});
+    window.visualViewport?.addEventListener('resize', schedule, {passive: true});
+    update();
+})();

@@ -1,0 +1,173 @@
+// Embed from the Sofia origin. Keep the browsing context alive between openings.
+(() => {
+  const script=document.currentScript
+  const origin = new URL(script.src).origin
+  /* BEGIN GENERATED LOCALES */
+  const localeLabels={"ar":{"embedOpen":"\u0627\u0633\u0623\u0644 Sofia","embedClose":"\u0625\u063a\u0644\u0627\u0642 Sofia","embedStandalone":"\u0641\u062a\u062d \u0628\u0634\u0643\u0644 \u0645\u0646\u0641\u0635\u0644","embedDialog":"Sofia \u2014 \u0645\u0633\u0627\u0639\u062f\u0629 \u0627\u062e\u062a\u064a\u0627\u0631 \u0627\u0644\u0645\u0637\u0627\u0639\u0645"},"de":{"embedOpen":"Sofia fragen","embedClose":"Sofia schlie\u00dfen","embedStandalone":"Separat \u00f6ffnen","embedDialog":"Sofia \u2014 Restaurantassistentin"},"en":{"embedOpen":"Ask Sofia","embedClose":"Close Sofia","embedStandalone":"Open separately","embedDialog":"Sofia \u2014 restaurant assistant"},"es":{"embedOpen":"Preguntar a Sofia","embedClose":"Cerrar Sofia","embedStandalone":"Abrir por separado","embedDialog":"Sofia \u2014 asistente de restaurantes"},"fr":{"embedOpen":"Demander \u00e0 Sofia","embedClose":"Fermer Sofia","embedStandalone":"Ouvrir s\u00e9par\u00e9ment","embedDialog":"Sofia \u2014 assistante restaurant"},"it":{"embedOpen":"Chiedi a Sofia","embedClose":"Chiudi Sofia","embedStandalone":"Apri separatamente","embedDialog":"Sofia \u2014 assistente per i ristoranti"},"ja":{"embedOpen":"Sofia\u306b\u805e\u304f","embedClose":"Sofia\u3092\u9589\u3058\u308b","embedStandalone":"\u5225\u306b\u958b\u304f","embedDialog":"Sofia \u2014 \u30ec\u30b9\u30c8\u30e9\u30f3\u30a2\u30b7\u30b9\u30bf\u30f3\u30c8"},"nl":{"embedOpen":"Vraag het Sofia","embedClose":"Sofia sluiten","embedStandalone":"Apart openen","embedDialog":"Sofia \u2014 restaurantassistent"},"pl":{"embedOpen":"Zapytaj Sofi\u0119","embedClose":"Zamknij Sofi\u0119","embedStandalone":"Otw\u00f3rz osobno","embedDialog":"Sofia \u2014 asystentka restauracyjna"},"pt-BR":{"embedOpen":"Pergunte \u00e0 Sofia","embedClose":"Fechar a Sofia","embedStandalone":"Abrir em outra aba","embedDialog":"Sofia \u2014 assistente para encontrar restaurantes"},"pt-PT":{"embedOpen":"Perguntar \u00e0 Sofia","embedClose":"Fechar Sofia","embedStandalone":"Abrir separadamente","embedDialog":"Sofia \u2014 assistente de restaurantes"},"ru":{"embedOpen":"\u0421\u043f\u0440\u043e\u0441\u0438\u0442\u044c Sofia","embedClose":"\u0417\u0430\u043a\u0440\u044b\u0442\u044c Sofia","embedStandalone":"\u041e\u0442\u043a\u0440\u044b\u0442\u044c \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e","embedDialog":"Sofia \u2014 \u0440\u0435\u0441\u0442\u043e\u0440\u0430\u043d\u043d\u044b\u0439 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a"},"tr":{"embedOpen":"Sofia\u2019ya sor","embedClose":"Sofia\u2019y\u0131 kapat","embedStandalone":"Ayr\u0131 a\u00e7","embedDialog":"Sofia \u2014 restoran asistan\u0131"}}
+  /* END GENERATED LOCALES */
+  const pageLocale=()=>{
+    const brazilianHost=/(^|\.)restaurantguru\.com\.br$/.test(location.hostname)
+    const fallback=brazilianHost?'pt-BR':location.hostname==='pt.restaurantguru.com'?'pt-PT':'en'
+    const [base,region]=(script.dataset.locale || document.documentElement.lang || fallback).trim().replace(/_/g,'-').toLowerCase().split('-')
+    if(base==='pt')return region==='br' || (!region && brazilianHost)?'pt-BR':'pt-PT'
+    return Object.hasOwn(localeLabels,base)?base:'en'
+  }
+  const locale=pageLocale()
+  const labels=localeLabels[locale]
+  const readPageContext=()=>{
+    const raw=script.dataset.rgPageContext
+    if(!raw||raw.length>32768)return null
+    try{
+      const context=JSON.parse(raw)
+      if(context?.subject?.kind==='restaurant')delete context.subject.dishes
+      return context
+    }catch{return null}
+  }
+  // Read only already available RG browser coordinates and public page metadata; never prompt or fetch.
+  function readLocationContext() {
+    const result={v:1,type:'rg.sofia.context',user:null,page:null}
+    if(script.id==='rg-sofia-embed')result.pageContext=readPageContext()
+    const point=(lat,lon)=>{if(lat==null||lon==null||lat===''||lon==='')return null;lat=Number(lat);lon=Number(lon);return Number.isFinite(lat)&&Math.abs(lat)<=90&&Number.isFinite(lon)&&Math.abs(lon)<=180?{lat,lon}:null}
+    try {
+      const service=window.geo_locate,cookie=service?.getGeoCookieValue?.(),ttl=Number(service?.geo_ttl)*1000
+      const capturedAt=Number(cookie?.expire_ts)-ttl,geo=point(cookie?.geo?.latitude,cookie?.geo?.longitude)
+      if(geo&&ttl>0&&ttl<=600000&&Number(cookie.expire_ts)>Date.now()&&capturedAt<=Date.now()+30000&&capturedAt>=Date.now()-600000)
+        result.user={source:'browser_geolocation',capturedAt:Math.round(capturedAt),geo}
+    } catch { /* Missing/expired RG browser state is not a location. */ }
+    const candidates=[]
+    const collect=value=>{
+      if(Array.isArray(value)){value.slice(0,30).forEach(collect);return}
+      if(!value||typeof value!=='object')return
+      if(Array.isArray(value['@graph']))value['@graph'].slice(0,30).forEach(collect)
+      const types=[value['@type']].flat()
+      if(types.some(t=>['Restaurant','City','CafeOrCoffeeShop'].includes(t)))candidates.push(value)
+    }
+    for(const script of document.querySelectorAll('script[type="application/ld+json"]'))try{if(script.textContent.length<=131072)collect(JSON.parse(script.textContent))}catch{}
+    const pageURL=new URL(location.href);pageURL.search='';pageURL.hash=''
+    const matches=candidates.filter(node=>{try{const u=new URL(node.url||node['@id'],location.href);u.search='';u.hash='';return u.href===pageURL.href}catch{return false}})
+    const node=matches.length===1?matches[0]:candidates.length===1?candidates[0]:null
+    if(node){
+      const address=node.address||{},country=typeof address.addressCountry==='string'?address.addressCountry:address.addressCountry?.name
+      const area=[address.addressLocality||(node['@type']==='City'?node.name:''),address.addressRegion,country].filter(v=>typeof v==='string'&&v.trim()).join(', ')
+      const geo=point(node.geo?.latitude,node.geo?.longitude)
+      if(area&&area.length<=256&&!/[<>\u0000-\u001f]/u.test(area))result.page={area,...(geo?{geo}:{})}
+      else if(geo)result.page={geo}
+      if(result.pageContext==null&&matches.length===1&&[node['@type']].flat().some(type=>type==='Restaurant'||type==='CafeOrCoffeeShop')){
+        const branchHost=/(^|\.)restaurantguru\.ru$/.test(pageURL.hostname)?'restaurantguru.ru':'restaurantguru.com'
+        const place={url:`https://${branchHost}${pageURL.pathname}`}
+        const clean=(value,max)=>typeof value==='string'&&value.trim().length<=max&&!/[<>\u0000-\u001f]/u.test(value)?value.trim():''
+        const name=clean(node.name,128)
+        const street=clean(address.streetAddress,256)
+        const fullAddress=clean(typeof address==='string'?address:street?[street,area].filter(Boolean).join(', '):'',256)
+        if(name)place.name=name
+        if(fullAddress)place.address=fullAddress
+        result.pageContext={subject:{kind:'restaurant',place}}
+        if(result.page?.area)result.pageContext.area=result.page.area
+      }
+    }
+    // The RG home search form has a configured location code and a display label.
+    // On the server, a selected location also gets a slug, while the IP city does not.
+    const form=document.querySelector('form.mainpage_searchform')
+    const field=name=>form?.querySelector('input[type="hidden"][name="'+name+'"]')?.value.trim()
+    const area=field('location_name'),code=field('location')
+    if(area && area.length<=256 && !/[<>\u0000-\u001f]/u.test(area) && code && code!=='-1'){
+      if(!result.page && field('location_slug'))result.page={area}
+      else if(!field('location_slug') && /^ci[1-9]\d*$/.test(code) && String(window.RGPage?.search_place_id)===code && window.RGPage?.page_type==='index')
+        result.ip={area}
+    }
+    // current_location and geo_memcache can contain IP-derived results. Neither proves
+    // the visitor's location or which city RG selected for the page.
+    return result
+  }
+  function mount() {
+    if (document.getElementById('sofia-widget')) return
+    const host = document.createElement('div')
+    host.id = 'sofia-widget'
+    host.lang=locale
+    host.dir=locale==='ar'?'rtl':'ltr'
+    const root = host.attachShadow({mode:'open'})
+    const style = document.createElement('link')
+    style.rel = 'stylesheet'
+    style.href = origin + '/embed.css'
+    const open = document.createElement('button')
+    open.type = 'button'
+    open.className = 'open'
+    open.textContent = labels.embedOpen
+    open.setAttribute('aria-expanded','false')
+    open.setAttribute('aria-controls','sofia-dialog')
+    const dialog = document.createElement('dialog')
+    dialog.id = 'sofia-dialog'
+    dialog.setAttribute('aria-label',labels.embedDialog)
+    const viewport = window.visualViewport
+    if (viewport) {
+      const resize = () => {
+        dialog.style.setProperty('--sofia-visible-height',viewport.height+'px')
+        dialog.style.setProperty('--sofia-visible-top',viewport.offsetTop+'px')
+      }
+      viewport.addEventListener('resize',resize)
+      viewport.addEventListener('scroll',resize)
+      resize()
+    }
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.className = 'close'
+    close.textContent = labels.embedClose
+    const standalone = document.createElement('a')
+    standalone.href = origin + '/'
+    standalone.target = '_blank'
+    standalone.rel = 'noopener noreferrer'
+    standalone.textContent = labels.embedStandalone
+    const bar = document.createElement('div')
+    bar.className = 'bar'
+    bar.append(standalone,close)
+    let frame, startRequested
+    const sendContext=()=>{if(frame?.contentWindow)frame.contentWindow.postMessage(readLocationContext(),origin)}
+    window.addEventListener('rg:sofia-context-changed',sendContext)
+    function dismiss() {
+      if (!dialog.open) return
+      startRequested = false
+      frame?.contentWindow?.postMessage({v:1,type:'rg.sofia.stop'},origin)
+      dialog.close()
+      open.setAttribute('aria-expanded','false')
+      open.focus()
+    }
+    open.addEventListener('click',event => {
+      if (dialog.open) return
+      if (!frame) {
+        frame = document.createElement('iframe')
+        startRequested = event.isTrusted && (navigator.userActivation?.isActive ?? true)
+        frame.addEventListener('load',sendContext,{once:true})
+        const frameLocale=pageLocale()
+        frame.title = localeLabels[frameLocale].embedDialog
+        frame.src = origin + '/?embed=1&locale='+encodeURIComponent(frameLocale)+(script.id==='rg-sofia-embed'?'&rgPageContext=1':'')
+        frame.allow = 'microphone; geolocation; autoplay'
+        frame.referrerPolicy = 'no-referrer'
+        frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox')
+        dialog.append(frame)
+      }
+      dialog.showModal()
+      open.setAttribute('aria-expanded','true')
+      close.focus()
+    })
+    close.addEventListener('click',dismiss)
+    standalone.addEventListener('click',dismiss)
+    dialog.addEventListener('cancel',event => {event.preventDefault(); dismiss()})
+    window.addEventListener('message',event => {
+      if (!frame || event.origin !== origin || event.source !== frame.contentWindow) return
+      const data = event.data
+      if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 2 || data.v !== 1) return
+      if(data.type === 'sofia.close')dismiss()
+      else if(data.type==='sofia.context.request')sendContext()
+      else if(data.type==='sofia.start.ready' && startRequested && dialog.open){
+        startRequested=false
+        sendContext()
+        frame.contentWindow.postMessage({v:1,type:'rg.sofia.start'},origin)
+      }
+    })
+    dialog.append(bar)
+    root.append(style,open,dialog)
+    document.body.append(host)
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',mount,{once:true})
+  else mount()
+})()

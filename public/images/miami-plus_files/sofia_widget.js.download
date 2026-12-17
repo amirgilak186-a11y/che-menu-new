@@ -1,0 +1,561 @@
+/* RG adapter only: Sofia owns the launcher, dialog and iframe lifecycle. */
+(() => {
+    'use strict';
+    const config = document.currentScript;
+    if (!config || document.getElementById('rg-sofia-embed')) return;
+    const banner = document.querySelector('[data-sofia-banner]');
+    const fallback = document.querySelector('[data-sofia-ad-fallback]');
+    const showAd = () => {
+        banner?.remove();
+        if (!fallback?.isConnected) return;
+        const ad = document.importNode(fallback.content, true);
+        const publift = ad.querySelector('[data-fuse]');
+        const vacancy = ad.querySelector('.adsbyrg');
+        fallback.replaceWith(ad);
+        if (publift) {
+            const fusetag = window.fusetag || (window.fusetag = {que: []});
+            fusetag.que.push(() => fusetag.loadSlotById(Number(publift.dataset.fuse)));
+        }
+        if (vacancy) window.RgAds?.init();
+    };
+
+    const origin = config.dataset.sofiaOrigin;
+    if (!window.HTMLDialogElement?.prototype.showModal || !origin
+        || (location.protocol === 'https:' && !origin.startsWith('https://'))) return showAd();
+    let labels;
+    try { labels = JSON.parse(config.dataset.sofiaLabels); } catch { return showAd(); }
+    if (!['chat', 'purpose', 'close', 'expand', 'restore'].every(key => typeof labels?.[key] === 'string' && labels[key])) return showAd();
+
+    const loadBudget = 15000;
+    let deadline = performance.now() + loadBudget;
+    let retried = false;
+    let stopped = false;
+    let script;
+    const report = (code, recoverable) => window.RGSofiaAnalytics?.error(code, recoverable);
+    const cleanLateMount = () => {
+        if (stopped) document.getElementById('sofia-widget')?.remove();
+    };
+    const unavailable = code => {
+        stopped = true;
+        cleanLateMount();
+        showAd();
+        console.warn('Sofia widget unavailable', code);
+    };
+    const stop = code => {
+        unavailable(code);
+        report(code, false);
+    };
+    const retryUrl = value => {
+        const url = new URL(value, document.baseURI);
+        url.searchParams.set('rg_sofia_retry', '1');
+        return url.href;
+    };
+    const resourceResult = (element, error) => new Promise(resolve => {
+        element.addEventListener('load', () => resolve(null), {once: true});
+        element.addEventListener('error', () => resolve(error), {once: true});
+    });
+    const withinBudget = async (result, timeoutCode) => {
+        let timer;
+        const timeout = new Promise(resolve => {
+            timer = setTimeout(() => resolve(timeoutCode), Math.max(0, deadline - performance.now()));
+        });
+        try { return await Promise.race([result, timeout]); }
+        finally { clearTimeout(timer); }
+    };
+    const loadWithRetry = async (load, allowFallback = false) => {
+        let error = await load(false);
+        if (error && !retried) {
+            retried = true;
+            report(error, true);
+            deadline = performance.now() + loadBudget;
+            error = await load(true);
+        }
+        if (error) report(error, allowFallback);
+        return error;
+    };
+    const loadScript = again => {
+        script?.remove();
+        script = document.createElement('script');
+        script.id = 'rg-sofia-embed';
+        script.src = again ? retryUrl(origin + '/embed.js') : origin + '/embed.js';
+        if (config.dataset.sofiaPageContext) script.dataset.rgPageContext = config.dataset.sofiaPageContext;
+        script.async = true;
+        script.referrerPolicy = 'no-referrer';
+        const result = resourceResult(script, 'embed_script_load_failed');
+        // An async script can still execute after its deadline or removal.
+        script.addEventListener('load', () => {
+            if (!stopped) return;
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', cleanLateMount, {once: true});
+            else cleanLateMount();
+        }, {once: true});
+        document.head.append(script);
+        return withinBudget(result, 'embed_script_timeout');
+    };
+    const stylesheetResult = (link, error) => link.sheet ? Promise.resolve(null) : resourceResult(link, error);
+    const watchStyles = (link, error, timeoutCode) => {
+        let result = stylesheetResult(link, error);
+        return async (allowFallback = false) => {
+            const failure = await loadWithRetry(again => {
+                if (again) {
+                    const replacement = link.cloneNode();
+                    replacement.href = retryUrl(link.href);
+                    result = stylesheetResult(replacement, error);
+                    link.replaceWith(replacement);
+                    link = replacement;
+                }
+                return withinBudget(result, timeoutCode);
+            }, allowFallback);
+            if (failure) link.remove();
+            return failure;
+        };
+    };
+
+    async function prepare() {
+        try {
+            let error = await loadWithRetry(loadScript);
+            if (error) { unavailable(error); return; }
+            // Sofia defers mounting when embed.js runs during parsing.
+            if (document.readyState === 'loading' && !document.getElementById('sofia-widget')) {
+                const domReady = new Promise(resolve => document.addEventListener('DOMContentLoaded', () => {
+                    cleanLateMount();
+                    resolve(null);
+                }, {once: true}));
+                error = await loadWithRetry(() => withinBudget(domReady, 'embed_mount_timeout'));
+                if (error) { unavailable(error); return; }
+            }
+            const host = document.getElementById('sofia-widget');
+            if (!host?.shadowRoot) { stop('embed_widget_missing'); return; }
+            const root = host.shadowRoot;
+            host.style.display = 'none';
+            const baseStyles = root.querySelector('link[rel="stylesheet"]');
+            if (!baseStyles) { stop('embed_base_css_missing'); return; }
+            const baseReady = watchStyles(baseStyles, 'embed_base_css_load_failed', 'embed_base_css_timeout');
+            const styles = document.createElement('link');
+            styles.rel = 'stylesheet';
+            styles.href = config.dataset.sofiaStyles;
+            const rgReady = watchStyles(styles, 'embed_rg_css_load_failed', 'embed_rg_css_timeout');
+            root.append(styles);
+            error = await baseReady();
+            if (error) { unavailable(error); return; }
+            const rgStylesError = await rgReady(true);
+
+            host.style.removeProperty('display');
+            const launcher = root.querySelector('.open');
+            const dialog = root.querySelector('dialog');
+            const close = root.querySelector('.close');
+            const bar = root.querySelector('.bar');
+            const vignetteOpen = () => location.hash === '#google_vignette'
+                && document.body.getAttribute('aria-hidden') === 'true';
+            const yieldToVignette = () => {
+                if (!vignetteOpen() || !dialog.open) return;
+                close.click();
+                window.RGSofiaAnalytics?.closeReason('google_vignette');
+            };
+            launcher.addEventListener('click', event => {
+                if (vignetteOpen()) event.stopImmediatePropagation();
+            }, {capture: true});
+            const title = 'Sofia AI';
+            const attachFrame = entryPoint => {
+                const frame = root.querySelector('iframe');
+                if (frame && dialog.open) {
+                    frame.title = title;
+                    window.RGSofiaContext?.attach(frame);
+                    window.RGSofiaAnalytics?.open(frame, entryPoint);
+                }
+            };
+            const detachFrame = () => {
+                window.RGSofiaContext?.detach();
+                window.RGSofiaAnalytics?.close();
+            };
+            close.addEventListener('click', () => window.RGSofiaAnalytics?.closeReason('close_button'), {capture: true});
+            dialog.addEventListener('cancel', () => window.RGSofiaAnalytics?.closeReason('escape'), {capture: true});
+            if (rgStylesError) {
+                showAd();
+                launcher.addEventListener('click', () => attachFrame('corner'));
+                dialog.addEventListener('close', detachFrame);
+                window.addEventListener('hashchange', yieldToVignette);
+                new MutationObserver(yieldToVignette).observe(document.body, {attributeFilter: ['aria-hidden']});
+                window.RGSofiaAnalytics?.launcherVisible(true, 'full');
+                return;
+            }
+            // Reuse Sofia's native, localized invitation rather than maintain a
+            // second set of its 12 language dictionaries in RG.
+            const invitation = launcher.textContent.trim();
+            const startsWithName = invitation.startsWith('Sofia');
+            const aiInvitation = startsWithName ? invitation.replace('Sofia', title) : invitation + ' (AI)';
+            launcher.setAttribute('aria-label', aiInvitation + ' — ' + labels.chat);
+            launcher.title = launcher.getAttribute('aria-label');
+            launcher.setAttribute('aria-haspopup', 'dialog');
+            dialog.setAttribute('aria-label', title + ' — ' + labels.purpose);
+
+            const portrait = document.createElement('img');
+            portrait.className = 'portrait';
+            portrait.src = origin + '/media/sofia-camilla-launcher.webp';
+            portrait.alt = '';
+            portrait.width = portrait.height = 52;
+            portrait.referrerPolicy = 'no-referrer';
+            portrait.decoding = 'async';
+            portrait.onerror = () => {
+                portrait.hidden = true;
+                if (!stopped) schedule();
+            };
+            const copy = document.createElement('span');
+            copy.className = 'launcher-copy';
+            const name = document.createElement('strong');
+            const action = document.createElement('span');
+            action.className = 'launcher-action';
+            action.textContent = invitation;
+            const badge = document.createElement('span');
+            badge.className = 'launcher-ai';
+            badge.dir = 'ltr';
+            badge.textContent = 'AI';
+            badge.setAttribute('aria-hidden', 'true');
+            const shortName = document.createElement('span');
+            shortName.className = 'launcher-short';
+            shortName.dir = 'ltr';
+            shortName.textContent = 'Sofia AI';
+            name.append(action, shortName);
+            if (startsWithName) action.replaceChildren('Sofia ', badge, invitation.slice('Sofia'.length));
+            else name.append(badge);
+            const caption = document.createElement('span');
+            caption.textContent = labels.chat;
+            copy.append(name, caption);
+            launcher.replaceChildren(portrait, copy);
+            let openingFromBanner = false;
+            if (banner) {
+                const cta = banner.querySelector('[data-sofia-banner-cta]');
+                if (!cta.textContent.trim()) cta.textContent = invitation;
+                banner.addEventListener('click', () => {
+                    if (dialog.open) return;
+                    openingFromBanner = true;
+                    try { launcher.click(); }
+                    finally { openingFromBanner = false; }
+                });
+                banner.hidden = false;
+            }
+
+            // Keep Sofia's own close listener/resource cleanup, replace only its UI.
+            bar.querySelector('a')?.remove();
+            const heading = document.createElement('span');
+            heading.className = 'sofia-heading';
+            heading.tabIndex = -1;
+            heading.setAttribute('role', 'heading');
+            heading.setAttribute('aria-level', '2');
+            const brand = document.createElement('strong');
+            brand.dir = 'ltr';
+            brand.textContent = title;
+            const purpose = document.createElement('span');
+            purpose.textContent = labels.purpose;
+            heading.append(brand, purpose);
+            bar.prepend(heading);
+            const icon = path => {
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                svg.setAttribute('viewBox', '0 0 24 24');
+                svg.setAttribute('aria-hidden', 'true');
+                const line = document.createElementNS(svg.namespaceURI, 'path');
+                line.setAttribute('d', path);
+                svg.append(line);
+                return svg;
+            };
+            close.replaceChildren(icon('M6 6l12 12M18 6L6 18'));
+            close.setAttribute('aria-label', labels.close);
+            close.title = labels.close;
+            const resize = document.createElement('button');
+            resize.type = 'button';
+            resize.className = 'size-toggle';
+            resize.setAttribute('aria-controls', dialog.id);
+            const setExpanded = expanded => {
+                // Never recreate or navigate the iframe: preserve the live dialogue.
+                dialog.classList.toggle('is-expanded', expanded);
+                resize.replaceChildren(icon(expanded
+                    ? 'M9 3v6H3m12 12v-6h6M9 9L3 3m12 12l6 6'
+                    : 'M9 3H3v6m12 12h6v-6M3 3l6 6m12 12l-6-6'));
+                resize.setAttribute('aria-pressed', String(expanded));
+                resize.setAttribute('aria-label', expanded ? labels.restore : labels.expand);
+                resize.title = expanded ? labels.restore : labels.expand;
+            };
+            setExpanded(false);
+            resize.addEventListener('click', () => {
+                const expanded = !dialog.classList.contains('is-expanded');
+                setExpanded(expanded);
+                window.RGSofiaAnalytics?.resize(expanded);
+            });
+            let returnFocus = false;
+            dialog.addEventListener('close', () => {
+                detachFrame();
+                setExpanded(false);
+                unlock();
+                returnFocus = !document.body.hasAttribute('data-body-scroll-fix')
+                    && !document.body.classList.contains('overflow') && !vignetteOpen();
+                place();
+            });
+            close.before(resize);
+            // Capture before showModal() focuses the dialog, preserving the page's
+            // original position. Join RG's owner set so another modal cannot
+            // accidentally unlock the page while Sofia is open (or vice versa).
+            let saved;
+            const scrollStyle = document.createElement('style');
+            const finishUnlock = () => {
+                if (!saved || dialog.open || document.body.hasAttribute('data-body-scroll-fix')) return;
+                scrollStyle.remove();
+                document.body.removeAttribute('data-rg-sofia-scroll-lock');
+                if (vignetteOpen()) return;
+                const state = saved;
+                saved = null;
+                window.scrollTo({left: state.x, top: state.y, behavior: 'instant'});
+            };
+            const lock = () => {
+                finishUnlock();
+                if (saved) return;
+                saved = {x: window.scrollX, y: window.scrollY};
+                const gutter = window.innerWidth - document.documentElement.offsetWidth;
+                const padding = getComputedStyle(document.body).paddingInlineEnd;
+                if (typeof window.bodyFixPosition === 'function') window.bodyFixPosition('sofia-widget');
+                document.body.setAttribute('data-body-scroll-fix', String(saved.y));
+                document.body.setAttribute('data-rg-sofia-scroll-lock', '');
+                // AdSense saves and restores inline overflow and position when it shows a vignette.
+                scrollStyle.textContent = `html { overflow: hidden !important; scrollbar-gutter: auto !important; scroll-behavior: auto !important; }
+                    body[data-rg-sofia-scroll-lock] { overflow: hidden !important; position: fixed !important;
+                        top: ${-saved.y}px !important; left: ${-saved.x}px !important; width: 100% !important;
+                        ${gutter > 0 ? `box-sizing: border-box !important; padding-inline-end: calc(${padding} + ${gutter}px) !important;` : ''} }`;
+                document.head.append(scrollStyle);
+            };
+            const unlock = () => {
+                if (!saved) return;
+                if (typeof window.bodyUnfixPosition === 'function') window.bodyUnfixPosition('sofia-widget');
+                else document.body.removeAttribute('data-body-scroll-fix');
+                finishUnlock();
+            };
+            launcher.addEventListener('click', lock, {capture: true});
+            launcher.addEventListener('click', () => {
+                // Native embed focuses Close; start on the noninteractive title
+                // instead, synchronously within the same activation event.
+                if (dialog.open) heading.focus({preventScroll: true});
+                attachFrame(openingFromBanner ? 'banner' : 'corner');
+            });
+
+            // Keep the launcher above RG's existing bottom controls and banners.
+            const googlePicker = '#credential_picker_container, #credential_picker_iframe';
+            const blockers = '.pierre-assist-wrapper, #head_btns, .top_b_app.bottom, #scroller, ins.adsbygoogle[data-anchor-status="displayed"], ' + googlePicker;
+            let scheduled = false;
+            const observed = new WeakSet();
+            const sizesChanged = new ResizeObserver(() => schedule());
+            const moving = new Set();
+            // Own only the vertical position while both controls share a row.
+            // Native moveScroller(), visibility and click handlers stay intact.
+            const rowStyle = document.createElement('style');
+            rowStyle.textContent = '#scroller[data-rg-sofia-row] { bottom: var(--rg-sofia-row-bottom) !important; }';
+            document.head.append(rowStyle);
+            let alignedScroller;
+            const releaseScroller = () => {
+                if (alignedScroller) {
+                    alignedScroller.removeAttribute('data-rg-sofia-row');
+                    alignedScroller.style.removeProperty('--rg-sofia-row-bottom');
+                    alignedScroller = null;
+                }
+            };
+            const place = () => {
+                scheduled = false;
+                yieldToVignette();
+                finishUnlock();
+                const button = launcher;
+                // Full-screen search uses its own scroll lock in the new design.
+                const modalOpen = vignetteOpen() || document.body.hasAttribute('data-body-scroll-fix')
+                    || document.body.classList.contains('overflow')
+                    || document.querySelector('.new_search_head.show') !== null;
+                const viewport = window.visualViewport;
+                const height = viewport?.height || window.innerHeight;
+                const width = viewport?.width || window.innerWidth;
+                const left = viewport?.offsetLeft || 0;
+                const top = viewport?.offsetTop || 0;
+                const bannerRect = banner?.getBoundingClientRect();
+                const bannerVisible = !!bannerRect && bannerRect.width > 0 && bannerRect.height > 0
+                    && bannerRect.bottom > top && bannerRect.top < top + height
+                    && bannerRect.right > left && bannerRect.left < left + width;
+                for (const [key, value] of Object.entries({width, height, left, top})) {
+                    const property = '--rg-sofia-view-' + key;
+                    const css = value + 'px';
+                    if (host.style.getPropertyValue(property) !== css) host.style.setProperty(property, css);
+                }
+                const gap = 12;
+                const base = width <= 600 ? 12 : 20;
+                const paginated = window.search_scroller || document.querySelector('.pagination');
+                const footer = (window.RGPage?.page_type === 'index' || paginated) ? document.querySelector('.footer') : null;
+                if (footer && !observed.has(footer)) { observed.add(footer); sizesChanged.observe(footer); }
+                const footerRect = footer?.getBoundingClientRect();
+                const footerOffset = footerRect?.height ? height + top - footerRect.top + gap : 0;
+                button.classList.remove('is-docked', 'is-slim', 'is-icon-only');
+                const occupied = [...document.querySelectorAll(paginated ? blockers + ', .pagination' : blockers)].filter(el => {
+                    // Measure a Google iframe through its containing element,
+                    // including overflow, without reading its cross-origin DOM.
+                    if (el.id === 'credential_picker_iframe' && el.closest('#credential_picker_container')) return false;
+                    if (!observed.has(el)) { observed.add(el); sizesChanged.observe(el); }
+                    const style = getComputedStyle(el);
+                    return style.visibility !== 'hidden' && style.opacity !== '0';
+                }).map(el => {
+                    const r = el.getBoundingClientRect();
+                    // Some localized/RTL action rows have children extending
+                    // beyond their wrapper. Reserve their actual hit areas too.
+                    const google = el.matches(googlePicker);
+                    const children = (el.id === 'head_btns' ? [...el.children] : google ? [...el.querySelectorAll('iframe')] : []).map(child => {
+                        if (!observed.has(child)) { observed.add(child); sizesChanged.observe(child); }
+                        return child.getBoundingClientRect();
+                    }).filter(child => child.width && child.height);
+                    // The scroll-to-top control already has a large transparent
+                    // hit area; keep it separate without reserving another row.
+                    const bounds = {left: Math.min(r.left, ...children.map(child => child.left)) - left,
+                        right: Math.max(r.right, ...children.map(child => child.right)) - left,
+                        top: Math.min(r.top, ...children.map(child => child.top)) - top,
+                        bottom: Math.max(r.bottom, ...children.map(child => child.bottom)) - top};
+                    return {...bounds, google, scroller: el.id === 'scroller',
+                        width: bounds.right - bounds.left, height: bounds.bottom - bounds.top,
+                        gap: el.id === 'scroller' ? 2 : el.id === 'head_btns' ? 6 : gap};
+                })
+                    .filter(r => r.width && r.height && r.top < height && r.bottom > 0);
+                const row = occupied.find(r => r.scroller && r.left < width && r.right > 0);
+                const obstacles = occupied.filter(r => !row || !r.scroller);
+                const compactOnly = window.innerWidth < 450;
+                const sizes = [];
+                if (!compactOnly) {
+                    const normal = button.getBoundingClientRect();
+                    sizes.push({width: normal.width, height: normal.height, docked: false});
+                }
+                if (compactOnly || width <= 600) {
+                    button.classList.add('is-docked');
+                    const small = button.getBoundingClientRect();
+                    sizes.push({width: small.width, height: small.height, docked: true});
+                    button.classList.add('is-slim');
+                    const slim = button.getBoundingClientRect();
+                    sizes.push({width: slim.width, height: slim.height, docked: true, slim: true});
+                    button.classList.add('is-icon-only');
+                    const avatar = button.getBoundingClientRect();
+                    sizes.push({width: avatar.width, height: avatar.height, docked: true, iconOnly: true});
+                }
+                const safeBottom = parseFloat(getComputedStyle(button).getPropertyValue('--safe-bottom')) || 0;
+                const safeRight = parseFloat(getComputedStyle(button).getPropertyValue('--safe-right')) || 0;
+                const findSlot = (obstacles, availableSizes = sizes, aboveBottom = 0) => {
+                    const candidates = [];
+                    for (const size of availableSizes) {
+                        // Grow compact controls downwards within the accepted action
+                        // row, retaining 6px edge/focus clearance and avoiding its
+                        // scroll-to-top neighbour instead of moving over the content.
+                        const rowOffset = row ? (row.height - size.height) / 2 : 0;
+                        const minimumBottom = Math.max((size.docked ? 6 : base) + safeBottom, aboveBottom,
+                            row ? base + safeBottom + rowOffset : 0, footerOffset + Math.max(rowOffset, 0));
+                        const bottoms = [minimumBottom, ...obstacles.flatMap(r => [height - r.top + r.gap,
+                            height - r.top + r.gap + rowOffset])];
+                        const rights = [base + safeRight, (size.docked ? 6 : base) + safeRight,
+                            ...obstacles.map(r => width - r.left + r.gap)];
+                        if (row) rights.push(width - row.left + gap);
+                        for (const bottom of bottoms) {
+                            for (const right of rights) {
+                                const rect = {left: width - right - size.width, right: width - right,
+                                    top: height - bottom - size.height, bottom: height - bottom};
+                                if (rect.left < gap || rect.top < gap || right > width / 2 || bottom < minimumBottom) continue;
+                                const controls = [rect];
+                                if (row) {
+                                    // Solve both hit areas around one center, including
+                                    // full/compact heights and the visual viewport.
+                                    const scrollRect = {...row, top: rect.top - rowOffset, bottom: rect.bottom + rowOffset};
+                                    if (scrollRect.top < gap || scrollRect.bottom > height - safeBottom
+                                        || (rect.left < row.right + gap && rect.right > row.left - gap)) continue;
+                                    controls.push(scrollRect);
+                                }
+                                if (controls.some(control => obstacles.some(r => control.left < r.right + r.gap && control.right > r.left - r.gap
+                                    && control.top < r.bottom + r.gap && control.bottom > r.top - r.gap))) continue;
+                                candidates.push({...size, bottom, right, score: bottom * 10 + right
+                                    + (right < base + safeRight ? 16 : 0)
+                                    + (size.iconOnly ? 256 : size.slim ? 140 : size.docked ? 128 : 0)});
+                            }
+                        }
+                    }
+                    candidates.sort((a, b) => a.score - b.score);
+                    return candidates[0];
+                };
+                const googlePrompts = obstacles.filter(r => r.google);
+                let slot;
+                if (googlePrompts.length && (width <= 600 || window.matchMedia('(pointer: coarse)').matches)) {
+                    const ordinary = findSlot(obstacles.filter(r => !r.google));
+                    const aboveBottom = Math.max(...googlePrompts.map(r => height - r.top + gap));
+                    // Lift the normal capsule intact rather than switch its size
+                    // merely because the Google sheet covers the bottom controls.
+                    const preferred = ordinary ? sizes.filter(size => size.width === ordinary.width && size.height === ordinary.height) : sizes;
+                    slot = findSlot(obstacles, preferred, aboveBottom) || findSlot(obstacles, sizes, aboveBottom);
+                } else {
+                    slot = findSlot(obstacles);
+                }
+                button.classList.toggle('is-docked', !!slot?.docked);
+                button.classList.toggle('is-slim', !!slot?.slim);
+                button.classList.toggle('is-icon-only', !!slot?.iconOnly);
+                for (const [key, value] of Object.entries({
+                    bottom: (slot?.bottom || base) + window.innerHeight - height - top,
+                    right: (slot?.right || base) + window.innerWidth - width - left
+                })) {
+                    const property = '--rg-sofia-' + key;
+                    if (host.style.getPropertyValue(property) !== value + 'px') host.style.setProperty(property, value + 'px');
+                }
+                const keyboardOpen = (viewport?.scale || 1) <= 1 && height < window.innerHeight * .7;
+                const canShowLauncher = !bannerVisible && !modalOpen && slot && !keyboardOpen;
+                const bounds = button.getBoundingClientRect();
+                const footerOverlap = canShowLauncher && [...document.querySelectorAll('.footer a[href], footer a[href]')].some(link =>
+                    [...link.getClientRects()].some(rect => rect.width && rect.height && rect.left < bounds.right && rect.right > bounds.left
+                        && rect.top < bounds.bottom && rect.bottom > bounds.top) && getComputedStyle(link).visibility === 'visible');
+                button.style.visibility = canShowLauncher && !footerOverlap ? '' : 'hidden';
+                if (row && canShowLauncher && !dialog.open) {
+                    const scroller = document.getElementById('scroller');
+                    if (alignedScroller !== scroller) releaseScroller();
+                    alignedScroller = scroller;
+                    const bottom = slot.bottom + (slot.height - row.height) / 2 + window.innerHeight - height - top;
+                    const value = bottom + 'px';
+                    if (scroller.style.getPropertyValue('--rg-sofia-row-bottom') !== value) {
+                        scroller.style.setProperty('--rg-sofia-row-bottom', value);
+                    }
+                    scroller.setAttribute('data-rg-sofia-row', '');
+                } else {
+                    releaseScroller();
+                }
+                window.RGSofiaAnalytics?.launcherVisible(!dialog.open && button.style.visibility !== 'hidden',
+                    slot?.iconOnly ? 'avatar' : slot?.docked ? 'compact' : 'full');
+                window.RGSofiaAnalytics?.bannerVisible(bannerVisible && !dialog.open && !modalOpen);
+                if (returnFocus && (bannerVisible || button.style.visibility !== 'hidden')) {
+                    (bannerVisible ? banner : button).focus({preventScroll: true});
+                    returnFocus = false;
+                }
+                for (const element of moving) if (!element.isConnected) moving.delete(element);
+                if (moving.size) schedule();
+            };
+            const schedule = () => {
+                if (!scheduled) { scheduled = true; requestAnimationFrame(place); }
+            };
+            place();
+            sizesChanged.observe(document.body);
+            if (banner) {
+                sizesChanged.observe(banner);
+                new IntersectionObserver(schedule).observe(banner);
+            }
+            window.addEventListener('resize', schedule, {passive: true});
+            window.addEventListener('scroll', schedule, {capture: true, passive: true});
+            window.addEventListener('hashchange', schedule);
+            window.addEventListener('popstate', schedule);
+            window.visualViewport?.addEventListener('resize', schedule, {passive: true});
+            window.visualViewport?.addEventListener('scroll', schedule, {passive: true});
+            document.addEventListener('transitionrun', event => {
+                if (event.target.matches?.(blockers)) { moving.add(event.target); schedule(); }
+            }, true);
+            document.addEventListener('animationstart', event => {
+                if (event.target.matches?.(googlePicker)) { moving.add(event.target); schedule(); }
+            }, true);
+            for (const type of ['transitionend', 'transitioncancel', 'animationend', 'animationcancel']) document.addEventListener(type, event => {
+                if (moving.delete(event.target)) schedule();
+            }, true);
+            new MutationObserver(schedule).observe(document.body, {
+                subtree: true, childList: true, attributes: true,
+                attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'data-body-scroll-fix']
+            });
+            fallback?.remove();
+        } catch {
+            stop('embed_init_failed');
+        }
+    }
+    prepare();
+})();

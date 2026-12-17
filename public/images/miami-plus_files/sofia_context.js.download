@@ -1,0 +1,129 @@
+/* Private RG geography snapshot: existing model/cookies only, never analytics. */
+(() => {
+    'use strict';
+    if (window.RGSofiaContext) return;
+    const config = document.currentScript;
+    if (!config?.dataset.origin) return;
+    const origin = config.dataset.origin;
+    let seed;
+    try { seed = JSON.parse(config.dataset.context); } catch { return; }
+    let frame, timer, last = '', selectedId = seed.rg?.source === 'selected' ? seed.rg.city_id : null;
+    let rgValue = seed.rg || null, nativeSeen = false, lastNativeId = null;
+    const requests = new Set();
+    const text = value => typeof value === 'string' && value.trim() && value.length <= 256 && !/[<>\u0000-\u001f]/u.test(value) ? value.trim() : null;
+    const number = value => value !== '' && value !== null && value !== undefined ? Number(value) : NaN;
+    const geo = (value, allowZero = false) => {
+        if (typeof value === 'string') value = value.split(',');
+        if (!value || typeof value !== 'object') return null;
+        const lat = number(value.latitude ?? value.lat ?? value[0]);
+        const lon = number(value.longitude ?? value.lon ?? value.lng ?? value[1]);
+        return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+            && (allowZero || lat !== 0 || lon !== 0) ? {lat, lon} : null;
+    };
+    const cityCode = value => /^ci[1-9]\d*$/.test(String(value)) ? Number(String(value).slice(2)) : null;
+    const nativeCity = () => {
+        const state = window.current_location;
+        const places = state?.locations?.result?.places;
+        if (!places || typeof places !== 'object') return null;
+        const id = cityCode(state.priority_location_id) || number(state.location_info?.city_id);
+        for (const [key, place] of Object.entries(places)) {
+            if (!place || (key !== 'current_city' && !cityCode(place.location_id))) continue;
+            const city_id = number(place.city_id ?? place.id);
+            if (!Number.isSafeInteger(city_id) || city_id < 1 || (id > 0 && city_id !== id)) continue;
+            const city = text(place.city_name) || text(place.name);
+            if (!city) continue;
+            const countryRecord = places.current_country;
+            const country = text(place.country_name) || (countryRecord && place.country_id != null
+                && String(place.country_id) === String(countryRecord.id) ? text(countryRecord.name) : null);
+            const area = text([...new Set([city, country].filter(Boolean))].join(', ')) || city;
+            const result = {area, city, city_id, source: city_id === selectedId ? 'selected' : 'detected'};
+            if (country) result.country = country;
+            const point = geo(place) || geo(place.geo);
+            if (point) result.geo = point;
+            return result;
+        }
+        return null;
+    };
+    const userPosition = () => {
+        try {
+            const service = window.geo_locate, cookie = service?.getGeoCookieValue?.();
+            const ttl = number(service?.geo_ttl) * 1000, expires = number(cookie?.expire_ts);
+            const capturedAt = Math.round(expires - ttl), point = geo(cookie?.geo, true);
+            if (point && ttl > 0 && ttl <= 600000 && expires > Date.now()
+                && capturedAt >= Date.now() - 600000 && capturedAt <= Date.now() + 30000) {
+                return {source: 'browser_geolocation', capturedAt, geo: point};
+            }
+        } catch { /* Missing/expired/corrupt browser cookie is not a GPS fix. */ }
+        return null;
+    };
+    const get = () => {
+        const native = nativeCity();
+        if (native || (window.current_location?.status === true && window.current_location.locations)) {
+            // An initial approximate cache must not erase the server selection;
+            // later genuine native city changes (including clearing it) do apply.
+            const preserveSelection = native && rgValue?.source === 'selected' && native.source !== 'selected'
+                && (!nativeSeen || native.city_id === lastNativeId);
+            if (!preserveSelection) rgValue = native;
+            nativeSeen = true;
+            lastNativeId = native?.city_id ?? null;
+        }
+        return {v: 1, type: 'rg.sofia.context', user: userPosition(), page: seed.page || null,
+            rg: rgValue, ...(seed.ip ? {ip: seed.ip} : {}), ...(requests.size ? {pending: true} : {})};
+    };
+    const send = (force = false) => {
+        if (!frame?.isConnected || !frame.contentWindow) return;
+        const packet = get(), signature = JSON.stringify(packet);
+        if (!force && signature === last) return;
+        try { frame.contentWindow.postMessage(packet, origin); last = signature; } catch { /* Keep RG usable. */ }
+    };
+    const onload = () => send(true);
+    const detach = () => {
+        clearInterval(timer); timer = null;
+        frame?.removeEventListener('load', onload);
+        frame = null; last = '';
+    };
+    const attach = next => {
+        if (frame === next) return;
+        detach(); frame = next;
+        frame.addEventListener('load', onload);
+        send(true);
+        // Native model objects and geo_locate can be initialized/replaced late.
+        // Read their in-memory values only while the widget is open. No getters
+        // which can start AJAX, geolocation requests or map-center fallbacks.
+        timer = setInterval(send, 500);
+    };
+    window.addEventListener('message', event => {
+        const data = event.data;
+        if (!frame?.contentWindow || event.origin !== origin || event.source !== frame.contentWindow
+            || !data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 2
+            || data.v !== 1 || data.type !== 'sofia.context.request') return;
+        send(true);
+    });
+    window.addEventListener('rg:sofia-context-changed', () => send());
+    window.addEventListener('pagehide', detach);
+    const jq = window.jQuery;
+    if (jq) {
+        const locationRequest = settings => {
+            try {
+                const url = new URL(settings.url, location.href);
+                const host = new URL(window.RGPage?.site_search_host_full || location.origin, location.origin).origin;
+                return [location.origin, host].includes(url.origin)
+                    && /\/(?:ajax\/get_current_location|location_info)\/?$/.test(url.pathname);
+            } catch { return false; }
+        };
+        jq(document).on('ajaxSend.sofiaContext', (_event, xhr, settings) => {
+            if (!locationRequest(settings)) return;
+            requests.add(xhr);
+            // jQuery's GET transport may already have moved data into the URL.
+            const params = new URL(settings.url, location.href).searchParams;
+            const body = typeof settings.data === 'string' ? new URLSearchParams(settings.data) : null;
+            if (body?.has('location')) params.set('location', body.get('location'));
+            else if (settings.data && Object.hasOwn(settings.data, 'location')) params.set('location', settings.data.location);
+            if (params.has('location')) selectedId = cityCode(params.get('location'));
+            send();
+        }).on('ajaxComplete.sofiaContext', (_event, xhr) => {
+            if (requests.delete(xhr)) send();
+        });
+    }
+    window.RGSofiaContext = {get, attach, detach};
+})();

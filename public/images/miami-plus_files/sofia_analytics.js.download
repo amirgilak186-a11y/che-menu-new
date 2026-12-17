@@ -1,0 +1,342 @@
+/* Optional Sofia funnel, using RG's existing OpenPanel client and proxy. */
+(() => {
+    'use strict';
+    if (window.RGSofiaAnalytics) return;
+    const config = document.currentScript;
+    if (!config?.dataset.origin) return;
+    const origin = config.dataset.origin;
+    const events = new Set([
+        'sofia_launcher_view', 'sofia_launcher_click', 'sofia_widget_open_attempt',
+        'sofia_widget_open', 'sofia_interaction_start', 'sofia_recommendations_view',
+        'sofia_restaurant_click', 'sofia_app_offer_view', 'sofia_app_offer_click',
+        'sofia_app_offer_close', 'sofia_widget_close', 'sofia_widget_resize',
+        'sofia_widget_error', 'sofia_widget_exit'
+    ]);
+    const enums = {
+        page_type: ['home', 'city', 'search', 'restaurant', 'other'],
+        design_version: ['old', 'new'],
+        locale: ['en', 'fr', 'es', 'de', 'it', 'pt', 'ru', 'tr', 'pl', 'nl', 'ar', 'ja'],
+        environment: ['test'], launcher_variant: ['ask_sofia_personalized_v1'],
+        entry_point: ['banner', 'corner'],
+        launcher_layout: ['full', 'compact', 'avatar'], viewport: ['mobile', 'tablet', 'desktop'],
+        mode: ['compact', 'fullscreen'], input_type: ['voice', 'text', 'starter'],
+        link_source: ['card', 'inline', 'details'],
+        trigger: ['recommendations', 'engagement', 'manual'],
+        destination: ['app_store', 'google_play', 'universal'],
+        reason: ['close_button', 'escape', 'backdrop', 'continue_web'],
+        close_reason: ['close_button', 'escape', 'iframe', 'google_vignette', 'pagehide', 'replaced', 'unknown'],
+        exit_stage: ['opening', 'opened', 'interacted', 'recommendations', 'restaurant', 'app_redirect'],
+        code: ['embed_load_failed', 'embed_script_load_failed', 'embed_script_timeout',
+            'embed_widget_missing', 'embed_mount_timeout', 'embed_base_css_missing',
+            'embed_base_css_load_failed', 'embed_base_css_timeout', 'embed_rg_css_load_failed',
+            'embed_rg_css_timeout', 'embed_init_failed', 'ready_timeout', 'frame_load_error',
+            'microphone_denied', 'voice_unavailable', 'search_failed', 'transport_closed', 'unknown']
+    };
+    const numbers = {
+        contract_version: [1, 1], event_index: [1, 1000000000], open_index: [0, 1000000],
+        duration_ms: [0, 86400000], active_duration_ms: [0, 86400000],
+        time_to_ready_ms: [0, 86400000], time_to_interaction_ms: [0, 86400000],
+        time_to_first_results_ms: [0, 86400000], result_count: [1, 100], result_position: [1, 100],
+        batch_index: [1, 10000], offer_index: [1, 10000],
+        recommendation_batches: [0, 10000], restaurant_clicks: [0, 10000]
+    };
+    const booleans = new Set(['is_first_open', 'is_first_batch', 'interaction_started', 'has_results', 'app_offer_shown', 'recoverable']);
+    const validValue = (key, value) => enums[key]?.includes(value)
+        || (numbers[key] && Number.isInteger(value) && value >= numbers[key][0] && value <= numbers[key][1])
+        || (booleans.has(key) && typeof value === 'boolean');
+    const rawPage = config.dataset.pageType;
+    const pageType = ['index', 'home', 'near_me'].includes(rawPage) ? 'home'
+        : ['nearby', 'list', 'seo_list', 'search_results'].includes(rawPage) ? 'search'
+        : rawPage === 'restaurant_menu' ? 'restaurant'
+        : enums.page_type.includes(rawPage) ? rawPage : 'other';
+    const language = (document.documentElement.lang || 'en').replace(/_/g, '-').toLowerCase().split('-')[0];
+    const context = {
+        page_type: pageType, design_version: config.dataset.designVersion === 'new' ? 'new' : 'old',
+        locale: enums.locale.includes(language) ? language : 'en', environment: 'test',
+        launcher_variant: 'ask_sofia_personalized_v1', contract_version: 1
+    };
+    const coarsePath = location.origin + '/__sofia/' + context.page_type;
+    let lastTimestamp = 0;
+    let eventIndex = 0;
+    let openIndex = 0;
+    let state;
+    let layout = 'full';
+    const placements = {banner: {}, corner: {}};
+    const wrapped = new WeakSet();
+    const now = () => performance.now();
+    const elapsed = start => Math.min(86400000, Math.max(0, Math.round((now() - start) / 100) * 100));
+
+    function filterSofia(event) {
+        if (event?.type !== 'track' || !events.has(event.payload?.name)) return false;
+        const properties = {};
+        for (const [key, value] of Object.entries(event.payload.properties || {})) {
+            if (validValue(key, value)) properties[key] = value;
+        }
+        // SDK globals may contain page-specific IDs, URLs or identified profiles.
+        // Sofia sends a coarse route only, never the visited/profile URL or referrer.
+        properties.__path = coarsePath;
+        const timestamp = event.payload.properties?.__timestamp;
+        if (typeof timestamp === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(timestamp)) properties.__timestamp = timestamp;
+        event.payload.properties = properties;
+        delete event.payload.profileId;
+        delete event.payload.groups;
+        return true;
+    }
+
+    function extendFilter(options) {
+        if (!options || (options.filter && wrapped.has(options.filter))) return false;
+        const previous = options.filter;
+        const filter = function (event) {
+            return events.has(event?.payload?.name) ? filterSofia(event)
+                : typeof previous === 'function' ? previous.call(this, event) : true;
+        };
+        wrapped.add(filter);
+        options.filter = filter;
+        return true;
+    }
+
+    function client() {
+        // RG's deployed SDK exposes this same instance as window.openpanel and
+        // window.op.options. Its queued init options are available before load.
+        const instance = window.openpanel || (typeof window.op === 'function' && window.op.options ? window.op : null);
+        if (instance?.options) { extendFilter(instance.options); return typeof window.op === 'function'; }
+        if (typeof window.op === 'function') {
+            const init = window.op.q?.find(call => call[0] === 'init');
+            if (init?.[1]) { extendFilter(init[1]); return true; }
+            // Never replace an unfamiliar/disabled client or load a second SDK.
+            return false;
+        }
+        if (!config.dataset.clientId || !config.dataset.apiUrl) return false;
+        const op = function () { if (op.q.length < 100) op.q.push(Array.from(arguments)); };
+        op.q = [];
+        window.op = op;
+        op('init', {
+            clientId: config.dataset.clientId, apiUrl: config.dataset.apiUrl,
+            trackScreenViews: false, trackOutgoingLinks: false, trackAttributes: false,
+            sessionReplay: {enabled: false}, filter: filterSofia
+        });
+        wrapped.add(filterSofia);
+        const sdk = document.createElement('script');
+        sdk.async = true;
+        sdk.src = location.origin + '/op/op1.js';
+        sdk.onerror = () => {
+            if (window.op === op) { op.q.length = 0; window.op = () => {}; }
+        };
+        document.head.append(sdk);
+        return true;
+    }
+
+    function eventContext(name, entryPoint = state?.entryPoint ?? 'corner') {
+        const impression = name === 'sofia_launcher_view';
+        return {
+            ...context, viewport: innerWidth <= 600 ? 'mobile' : innerWidth <= 1024 ? 'tablet' : 'desktop',
+            entry_point: entryPoint, ...(entryPoint === 'corner' ? {launcher_layout: layout} : {}),
+            open_index: impression ? 0 : state?.index || 0,
+            ...(!impression && state ? {is_first_open: state.index === 1} : {}),
+            mode: impression ? 'compact' : state?.mode || 'compact'
+        };
+    }
+
+    function send(name, properties = {}) {
+        try {
+            if (!events.has(name) || !client()) return false;
+            lastTimestamp = Math.max(Date.now(), lastTimestamp + 1);
+            window.op('track', name, {
+                ...eventContext(name, properties.entry_point), ...properties,
+                event_index: ++eventIndex, __timestamp: new Date(lastTimestamp).toISOString()
+            });
+            return true;
+        } catch { return false; }
+    }
+
+    function grantDirectAppClick(offerIndex, offer) {
+        const options = window.openpanel?.options ?? window.op?.options;
+        if (typeof window.op !== 'function' || window.op.q || !options || options.disabled || options.waitForProfile
+            || options.clientSecret || !options.clientId || options.clientId !== config.dataset.clientId) return;
+        try {
+            const apiUrl = new URL(config.dataset.apiUrl, location.origin);
+            if (apiUrl.protocol !== 'https:' || apiUrl.href !== location.origin + '/op/api'
+                || new URL(options.apiUrl, location.origin).href !== apiUrl.href) return;
+            state.frame.contentWindow.postMessage({
+                v: 1, type: 'rg.sofia.analytics.app_offer_click', session_id: state.nonce,
+                offer_index: offerIndex, url: apiUrl.href + '/track', client_id: options.clientId,
+                properties: {...eventContext('sofia_app_offer_click'), __path: coarsePath, event_index: ++eventIndex}
+            }, origin);
+            offer.direct = true;
+        } catch { /* The child can still use the parent transport. */ }
+    }
+
+    function impression(entryPoint) {
+        const placement = placements[entryPoint];
+        clearTimeout(placement.timer);
+        if (!placement.sent && placement.visible && document.visibilityState === 'visible') {
+            placement.sent = true;
+            send('sofia_launcher_view', {entry_point: entryPoint});
+        }
+    }
+    function scheduleImpression(entryPoint) {
+        const placement = placements[entryPoint];
+        clearTimeout(placement.timer);
+        if (placement.visible && !placement.sent && document.visibilityState === 'visible') {
+            placement.timer = setTimeout(() => impression(entryPoint), 1000);
+        }
+    }
+    function placementVisible(entryPoint, visible) {
+        const placement = placements[entryPoint];
+        if (placement.visible === visible) return;
+        placement.visible = visible;
+        scheduleImpression(entryPoint);
+    }
+    function launcherVisible(value, nextLayout) {
+        layout = enums.launcher_layout.includes(nextLayout) ? nextLayout : layout;
+        placementVisible('corner', value);
+    }
+    function stopTimers(session) {
+        clearTimeout(session.retry);
+        clearTimeout(session.timeout);
+    }
+    function deactivate(session) {
+        session.active = false;
+        session.listeners.abort();
+        stopTimers(session);
+    }
+    function summary() {
+        return {exit_stage: state.stage, duration_ms: elapsed(state.start),
+            active_duration_ms: Math.min(86400000, Math.round((state.activeTime + (state.activeSince === null ? 0 : now() - state.activeSince)) / 100) * 100),
+            interaction_started: state.interacted, has_results: state.lastBatch > 0,
+            recommendation_batches: state.batches, restaurant_clicks: state.clicks, app_offer_shown: state.offers.size > 0};
+    }
+    function close(reason) {
+        if (!state?.active) return;
+        send('sofia_widget_close', {...summary(), close_reason: reason || state.closeReason});
+        deactivate(state);
+    }
+    function error(code, recoverable = true) {
+        if (!enums.code.includes(code)) return;
+        send('sofia_widget_error', {code, recoverable, ...(state?.active ? {exit_stage: state.stage} : {})});
+    }
+    function open(frame, entryPoint = 'corner') {
+        if (!frame || !Object.hasOwn(placements, entryPoint) || (state?.active && state.frame === frame)) return;
+        if (state?.active) close('replaced');
+        impression(entryPoint); // A deliberate click qualifies a shorter, genuine exposure.
+        let nonce;
+        try {
+            if (crypto.randomUUID) nonce = crypto.randomUUID();
+            else {
+                const bytes = crypto.getRandomValues(new Uint8Array(16));
+                bytes[6] = (bytes[6] & 15) | 64;
+                bytes[8] = (bytes[8] & 63) | 128;
+                const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+                nonce = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+            }
+        } catch { return; }
+        const session = state = {
+            frame, nonce, entryPoint, index: ++openIndex, seq: 0, active: true,
+            start: now(), activeSince: document.visibilityState === 'visible' ? now() : null, activeTime: 0,
+            stage: 'opening', ready: false, interacted: false, lastBatch: 0, batches: 0, clicks: 0,
+            offers: new Map(), closeReason: 'unknown', mode: 'compact', attempts: 0, listeners: new AbortController()
+        };
+        send('sofia_launcher_click');
+        send('sofia_widget_open_attempt');
+        const init = () => {
+            if (state !== session || !session.active || session.ready || session.attempts++ >= 30) return;
+            if (!frame.contentWindow) return;
+            try { frame.contentWindow.postMessage({v: 1, type: 'rg.sofia.analytics.init', session_id: session.nonce}, origin); }
+            catch { return; }
+            session.retry = setTimeout(init, 500);
+        };
+        const {signal} = session.listeners;
+        frame.addEventListener('load', () => {
+            if (!session.ready) { clearTimeout(session.retry); session.attempts = 0; init(); }
+        }, {signal});
+        frame.addEventListener('error', () => { if (session.active) error('frame_load_error'); }, {signal});
+        session.timeout = setTimeout(() => { if (session.active && !session.ready) error('ready_timeout'); }, 15000);
+        init();
+    }
+    const exact = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+        && Object.prototype.toString.call(object) === '[object Object]'
+        && Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key));
+    const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+    const appOfferClick = {offer_index: value => integer(value, 1, 10000), destination: value => enums.destination.includes(value)};
+    const schemas = {
+        ready: {}, interaction_start: {input_type: value => enums.input_type.includes(value)},
+        recommendations_view: {result_count: value => integer(value, 1, 100), batch_index: value => integer(value, 1, 10000)},
+        restaurant_click: {result_position: value => integer(value, 1, 100), link_source: value => enums.link_source.includes(value)},
+        app_offer_view: {offer_index: value => integer(value, 1, 10000), trigger: value => enums.trigger.includes(value)},
+        app_offer_click: appOfferClick,
+        app_offer_click_direct: appOfferClick,
+        app_offer_close: {offer_index: value => integer(value, 1, 10000), reason: value => enums.reason.includes(value)},
+        error: {code: value => ['microphone_denied', 'voice_unavailable', 'search_failed', 'transport_closed', 'unknown'].includes(value), recoverable: value => typeof value === 'boolean'}
+    };
+    window.addEventListener('message', event => {
+        if (!state?.active || event.origin !== origin || event.source !== state.frame.contentWindow) return;
+        const data = event.data;
+        if (exact(data, ['v', 'type']) && data.v === 1 && data.type === 'sofia.close') { state.closeReason = 'iframe'; return; }
+        if (!exact(data, ['v', 'type', 'session_id', 'seq', 'event', 'params']) || data.v !== 1
+            || data.type !== 'sofia.analytics' || data.session_id !== state.nonce
+            || !integer(data.seq, 1, 1000000) || data.seq <= state.seq
+            || typeof data.event !== 'string' || !Object.hasOwn(schemas, data.event)) return;
+        const schema = schemas[data.event], params = data.params;
+        if (!exact(params, Object.keys(schema)) || !Object.entries(schema).every(([key, valid]) => valid(params[key]))) return;
+        if (!state.ready && data.event !== 'ready') return;
+        state.seq = data.seq;
+        if (data.event === 'ready') {
+            if (state.ready) return;
+            state.ready = true; state.stage = 'opened'; stopTimers(state);
+            send('sofia_widget_open', {time_to_ready_ms: elapsed(state.start)});
+        } else if (data.event === 'interaction_start') {
+            if (state.interacted) return;
+            state.interacted = true; state.stage = 'interacted';
+            send('sofia_interaction_start', {...params, time_to_interaction_ms: elapsed(state.start)});
+        } else if (data.event === 'recommendations_view') {
+            if (!state.interacted || params.batch_index <= state.lastBatch) return;
+            const first = state.lastBatch === 0;
+            state.lastBatch = params.batch_index; state.batches++; state.stage = 'recommendations';
+            send('sofia_recommendations_view', {...params, is_first_batch: first,
+                ...(first ? {time_to_first_results_ms: elapsed(state.start)} : {})});
+        } else if (data.event === 'restaurant_click') {
+            if (!state.lastBatch) return;
+            state.clicks = Math.min(10000, state.clicks + 1); state.stage = 'restaurant';
+            send('sofia_restaurant_click', params);
+        } else if (data.event === 'app_offer_view') {
+            if (state.offers.has(params.offer_index) || state.offers.size >= 100) return;
+            const offer = {};
+            state.offers.set(params.offer_index, offer);
+            if (send('sofia_app_offer_view', params)) grantDirectAppClick(params.offer_index, offer);
+        } else if (data.event === 'app_offer_click' || data.event === 'app_offer_click_direct' || data.event === 'app_offer_close') {
+            const offer = state.offers.get(params.offer_index);
+            const direct = data.event === 'app_offer_click_direct';
+            if (!offer || offer.resolved || (direct && !offer.direct)) return;
+            offer.resolved = true;
+            if (data.event !== 'app_offer_close') state.stage = 'app_redirect';
+            if (!direct) send('sofia_' + data.event, params);
+        } else if (data.event === 'error') error(params.code, params.recoverable);
+    });
+    document.addEventListener('visibilitychange', () => {
+        for (const entryPoint in placements) scheduleImpression(entryPoint);
+        if (!state?.active) return;
+        if (document.visibilityState === 'hidden' && state.activeSince !== null) {
+            state.activeTime += now() - state.activeSince; state.activeSince = null;
+        } else if (document.visibilityState === 'visible' && state.activeSince === null) state.activeSince = now();
+    });
+    window.addEventListener('pagehide', event => {
+        for (const placement of Object.values(placements)) clearTimeout(placement.timer);
+        if (!state?.active || state.exitSent) return;
+        send('sofia_widget_exit', {...summary(), close_reason: 'pagehide'}); state.exitSent = true;
+        if (!event.persisted) deactivate(state);
+    });
+    window.addEventListener('pageshow', event => {
+        if (event.persisted) for (const entryPoint in placements) scheduleImpression(entryPoint);
+        if (state?.active) state.exitSent = false;
+    });
+    window.RGSofiaAnalytics = {
+        launcherVisible, bannerVisible: value => placementVisible('banner', value), open, close, error,
+        closeReason: reason => { if (state?.active && enums.close_reason.includes(reason)) state.closeReason = reason; },
+        resize: expanded => {
+            if (!state?.active) return;
+            const mode = expanded ? 'fullscreen' : 'compact';
+            if (mode === state.mode) return;
+            state.mode = mode; send('sofia_widget_resize');
+        }
+    };
+})();
